@@ -4,7 +4,7 @@ name: Docker Build Pipeline
 on:
   push:
     branches:
-      - main
+      - feature/helm-github-actions
   
 
 jobs:
