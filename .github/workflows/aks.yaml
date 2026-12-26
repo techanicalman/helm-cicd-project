@@ -1,0 +1,138 @@
+
+name: Parameterized Helm Deployment to AKS
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options:
+          - dev
+          - sit
+          - prod
+
+      chart_name:
+        description: "Helm chart name"
+        required: true
+        type: string
+        default: my-chart
+
+      chart_version:
+        description: "Helm chart version"
+        required: true
+        type: string
+        default: "1.2.0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aks-deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy Helm Chart to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+
+    # Select GitHub Environment for Azure credentials
+    environment: ${{ inputs.environment }}
+
+    steps:
+
+      # Step 1: Checkout selected GitHub branch
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # Step 2: Validate user parameters
+      - name: Validate Deployment Parameters
+        shell: bash
+        run: |
+          echo "Environment: ${{ inputs.environment }}"
+          echo "Chart: ${{ inputs.chart_name }}"
+          echo "Version: ${{ inputs.chart_version }}"
+
+          if [[ ! "${{ inputs.chart_name }}" =~ ^[a-z0-9-]+$ ]]; then
+            echo "Invalid chart name"
+            exit 1
+          fi
+
+          if [[ ! "${{ inputs.chart_version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid chart version"
+            exit 1
+          fi
+
+          if [[ "${{ inputs.environment }}" != "dev" &&
+                "${{ inputs.environment }}" != "sit" &&
+                "${{ inputs.environment }}" != "prod" ]]; then
+            echo "Invalid environment"
+            exit 1
+          fi
+
+          echo "Parameter validation successful"
+
+      # Step 3: Download Helm chart from JFrog
+      - name: Download Helm Chart from JFrog
+        env:
+          JFROG_URL: ${{ secrets.JFROG_URL }}
+          JFROG_TOKEN: ${{ secrets.JFROG_TOKEN }}
+          CHART_NAME: ${{ inputs.chart_name }}
+          CHART_VERSION: ${{ inputs.chart_version }}
+        run: |
+          mkdir -p packages
+
+          CHART_PACKAGE="${CHART_NAME}-${CHART_VERSION}.tgz"
+
+          JFROG_URL="${JFROG_URL%/}"
+
+          curl -fSsL \
+            -H "Authorization: Bearer $JFROG_TOKEN" \
+            -o "packages/$CHART_PACKAGE" \
+            "$JFROG_URL/artifactory/helm-local/$CHART_PACKAGE"
+
+          test -s "packages/$CHART_PACKAGE"
+
+          echo "Helm chart downloaded successfully"
+
+      # Step 4: Install Helm
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+
+      # Step 5: Authenticate to Azure
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      # Step 6: Connect to selected AKS cluster
+      - name: Set AKS Context
+        uses: azure/aks-set-context@v4
+        with:
+          resource-group: ${{ vars.AKS_RESOURCE_GROUP }}
+          cluster-name: ${{ vars.AKS_CLUSTER_NAME }}
+
+      # Step 7: Deploy Helm Chart
+      - name: Deploy to AKS
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          CHART_NAME: ${{ inputs.chart_name }}
+          CHART_VERSION: ${{ inputs.chart_version }}
+          TARGET_NAMESPACE: ${{ vars.AKS_NAMESPACE }}
+        run: |
+          CHART_PACKAGE="packages/${CHART_NAME}-${CHART_VERSION}.tgz"
+
+          helm upgrade --install "$CHART_NAME" "$CHART_PACKAGE" \
+            --namespace "$TARGET_NAMESPACE" \
+            --create-namespace \
+            -f "deploy/values-${TARGET_ENV}.yaml"
+
+      # Step 8: Verify Deployment
+      - name: Verify Deployment
+        run: |
+          helm list -n "${{ vars.AKS_NAMESPACE }}"
+          kubectl get pods -n "${{ vars.AKS_NAMESPACE }}"
+          kubectl get services -n "${{ vars.AKS_NAMESPACE }}"
