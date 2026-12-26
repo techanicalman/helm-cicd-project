@@ -2,6 +2,9 @@
 name: Docker Build Pipeline
 
 on:
+  push:
+    branches:
+      - feature/helm-github-actions
   workflow_dispatch:
     
   
