@@ -2,7 +2,10 @@
 name: Docker Build Pipeline
 
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - main
+  
 
 jobs:
 
