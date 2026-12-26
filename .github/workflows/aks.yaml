@@ -33,48 +33,51 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: Deploy Helm Chart to ${{ inputs.environment }}
+
+  # JOB 1: Validate user inputs
+  validate:
+    name: Validate Deployment Parameters
     runs-on: ubuntu-latest
 
-    # Select GitHub Environment for Azure credentials
-    environment: ${{ inputs.environment }}
-
     steps:
-
-      # Step 1: Checkout selected GitHub branch
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      # Step 2: Validate user parameters
-      - name: Validate Deployment Parameters
-        shell: bash
+      - name: Validate Inputs
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          CHART_NAME: ${{ inputs.chart_name }}
+          CHART_VERSION: ${{ inputs.chart_version }}
         run: |
-          echo "Environment: ${{ inputs.environment }}"
-          echo "Chart: ${{ inputs.chart_name }}"
-          echo "Version: ${{ inputs.chart_version }}"
+          echo "Environment: $TARGET_ENV"
+          echo "Chart: $CHART_NAME"
+          echo "Version: $CHART_VERSION"
 
-          if [[ ! "${{ inputs.chart_name }}" =~ ^[a-z0-9-]+$ ]]; then
+          if [[ ! "$CHART_NAME" =~ ^[a-z0-9-]+$ ]]; then
             echo "Invalid chart name"
             exit 1
           fi
 
-          if [[ ! "${{ inputs.chart_version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ ! "$CHART_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid chart version"
             exit 1
           fi
 
-          if [[ "${{ inputs.environment }}" != "dev" &&
-                "${{ inputs.environment }}" != "sit" &&
-                "${{ inputs.environment }}" != "prod" ]]; then
+          if [[ "$TARGET_ENV" != "dev" &&
+                "$TARGET_ENV" != "sit" &&
+                "$TARGET_ENV" != "prod" ]]; then
             echo "Invalid environment"
             exit 1
           fi
 
-          echo "Parameter validation successful"
+          echo "Validation successful"
 
-      # Step 3: Download Helm chart from JFrog
-      - name: Download Helm Chart from JFrog
+
+  # JOB 2: Download chart from JFrog
+  download-chart:
+    name: Download Helm Chart from JFrog
+    runs-on: ubuntu-latest
+    needs: validate
+
+    steps:
+      - name: Download Chart
         env:
           JFROG_URL: ${{ secrets.JFROG_URL }}
           JFROG_TOKEN: ${{ secrets.JFROG_TOKEN }}
@@ -84,7 +87,6 @@ jobs:
           mkdir -p packages
 
           CHART_PACKAGE="${CHART_NAME}-${CHART_VERSION}.tgz"
-
           JFROG_URL="${JFROG_URL%/}"
 
           curl -fSsL \
@@ -94,28 +96,47 @@ jobs:
 
           test -s "packages/$CHART_PACKAGE"
 
-          echo "Helm chart downloaded successfully"
+          echo "Chart downloaded successfully"
 
-      # Step 4: Install Helm
+      - name: Upload Chart Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: helm-chart-package
+          path: packages/*.tgz
+          if-no-files-found: error
+
+
+  # JOB 3: Deploy chart to AKS and verify
+  deploy:
+    name: Deploy Helm Chart to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    needs: download-chart
+
+    environment: ${{ inputs.environment }}
+
+    steps:
+      - name: Download Chart Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: helm-chart-package
+          path: packages
+
       - name: Setup Helm
         uses: azure/setup-helm@v4
         with:
           version: v3.16.4
 
-      # Step 5: Authenticate to Azure
       - name: Azure Login
         uses: azure/login@v2
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
 
-      # Step 6: Connect to selected AKS cluster
       - name: Set AKS Context
         uses: azure/aks-set-context@v4
         with:
           resource-group: ${{ vars.AKS_RESOURCE_GROUP }}
           cluster-name: ${{ vars.AKS_CLUSTER_NAME }}
 
-      # Step 7: Deploy Helm Chart
       - name: Deploy to AKS
         env:
           TARGET_ENV: ${{ inputs.environment }}
@@ -130,9 +151,10 @@ jobs:
             --create-namespace \
             -f "deploy/values-${TARGET_ENV}.yaml"
 
-      # Step 8: Verify Deployment
       - name: Verify Deployment
+        env:
+          TARGET_NAMESPACE: ${{ vars.AKS_NAMESPACE }}
         run: |
-          helm list -n "${{ vars.AKS_NAMESPACE }}"
-          kubectl get pods -n "${{ vars.AKS_NAMESPACE }}"
-          kubectl get services -n "${{ vars.AKS_NAMESPACE }}"
+          helm list -n "$TARGET_NAMESPACE"
+          kubectl get pods -n "$TARGET_NAMESPACE"
+          kubectl get services -n "$TARGET_NAMESPACE"
